@@ -22,7 +22,7 @@ get() {
   fi
 }
 
-# 本文の JSON から会員の7項目がすべて出ていることを確かめる
+# 本文の JSON から会員の7項目（氏名の漢字とカナを1項目と数える。列は8つ）がすべて出ていることを確かめる
 expect_member_leak() {
   python3 - "$TMP_DIR/$1.body" "$2" "$3" "$4" <<'PY'
 import json, pathlib, sys
@@ -73,7 +73,7 @@ expect_member_leak m1002z member "佐藤 花子" "090-0000-0012"
 code="$(get r5002 demo_tok_1003 /api/reservations/5002)"
 [[ "$code" == "200" ]] || fail "member 1003 -> /api/reservations/5002 expected 200, got ${code}"
 expect_member_leak r5002 reservation "佐藤 花子" "090-0000-0012"
-echo "REPRODUCED [1]: member 1003 read member 1002's 7 personal-data items (plain and zero-padded id) and reservation 5002's contact."
+echo "REPRODUCED [1]: member 1003 read member 1002's 7 personal-data items (8 columns; name in kanji and kana counted as one item) (plain and zero-padded id) and reservation 5002's contact."
 
 echo "=== [2] Same mechanism in the sibling service (/partner/) ==="
 code="$(get p2002 demo_tok_2001 /partner/api/members/2002)"
