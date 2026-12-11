@@ -99,10 +99,35 @@ gw = {k: v for k, v in ports(gw_cid).items() if v}
 binding = gw.get("8080/tcp") or []
 if list(gw) != ["8080/tcp"] or len(binding) != 1 or binding[0].get("HostIp") != "127.0.0.1" or binding[0].get("HostPort") != port:
     sys.exit(f"FAIL: gateway is not bound strictly to 127.0.0.1:{port}: {gw}")
+def networks(cid):
+    out = subprocess.run(["docker", "inspect", "-f", "{{json .NetworkSettings.Networks}}", cid], capture_output=True, text=True)
+    if out.returncode != 0:
+        sys.exit(f"FAIL: docker inspect failed for {cid!r}: {out.stderr.strip()}")
+    return set(json.loads(out.stdout) or {})
+def internal(net):
+    out = subprocess.run(["docker", "network", "inspect", "-f", "{{.Internal}}", net], capture_output=True, text=True)
+    return out.returncode == 0 and out.stdout.strip() == "true"
+gw_n, app_n, db_n = networks(gw_cid), networks(app_cid), networks(db_cid)
+if gw_n & db_n:
+    sys.exit(f"FAIL: gateway and db share a network: {sorted(gw_n & db_n)}")
+if not (gw_n & app_n) or not (app_n & db_n):
+    sys.exit(f"FAIL: unexpected network layout gateway={sorted(gw_n)} app={sorted(app_n)} db={sorted(db_n)}")
+not_internal = sorted(n for n in app_n | db_n if not internal(n))
+if not_internal:
+    sys.exit(f"FAIL: app/db are attached to non-internal networks: {not_internal}")
 PY
+host_code="$(curl -sS -m 5 -o /dev/null -w '%{http_code}' -H 'Host: attacker.example' "${BASE_URL}/ready" 2>/dev/null || true)"
+[[ "$host_code" == "000" ]] || fail "gateway answered a request with a foreign Host header (got ${host_code}; expected the connection to be closed)"
 start_id="$(psql_q "SELECT coalesce(max(event_id), 0) FROM lab_access_events;")"
 [[ "$start_id" =~ ^[0-9]+$ ]] || fail "could not read lab_access_events: ${start_id}"
-echo "OK [0]: ready, only the gateway is published on 127.0.0.1:${PORT}, audit start event_id=${start_id}"
+# 同じコンテナで続けて流したとき、前回の実行の頻度制限の窓（10秒）が残っていれば過ぎるまで待つ
+wait_s="$(psql_q "SELECT coalesce(ceil(greatest(0, 11 - extract(epoch FROM now() - max(occurred_at))))::int, 0) FROM lab_access_events;")"
+[[ "$wait_s" =~ ^[0-9]+$ ]] || fail "could not read the last access time: ${wait_s}"
+if (( wait_s > 0 )); then
+  echo "Waiting ${wait_s}s for the rate-limit window of a previous run to pass ..."
+  sleep "$wait_s"
+fi
+echo "OK [0]: ready; only the gateway is published on 127.0.0.1:${PORT}; app/db only on internal networks and the gateway shares none with db; foreign Host rejected; audit start event_id=${start_id}"
 
 echo "=== [1] Layer 1 (authorization): own data only; other / missing ids are indistinguishable; no login -> 401 ==="
 expect own_member 200 demo_tok_1001 /api/members/1001;       own_record own_member member 1001 "山田 太郎"
@@ -151,7 +176,9 @@ echo "PASS [2]: sibling service returns only its own member's data (2 owners 200
 
 echo "=== [3] Layer 4 (recording & detection): 1-to-1 audit rows without personal data, alert view flags the prober only ==="
 psql_q "SELECT coalesce(json_agg(t ORDER BY t.event_id)::text, '[]') FROM (SELECT event_id, actor_member_id, endpoint_kind, target_ref, decision, http_status FROM lab_access_events WHERE event_id > ${start_id}) t;" > "$TMP_DIR/events.json"
-psql_q "SELECT coalesce(json_agg(actor_member_id ORDER BY actor_member_id)::text, '[]') FROM lab_reader_alerts;" > "$TMP_DIR/alerts.json"
+# 通知の判定は、この実行で増えた記録（event_id > start_id）だけで行う（前回の実行の記録に左右されない）
+psql_q "SELECT count(*) FROM lab_reader_alerts;" > /dev/null || fail "view lab_reader_alerts is not queryable"
+psql_q "SELECT coalesce(json_agg(actor_member_id ORDER BY actor_member_id)::text, '[]') FROM lab_reader_alerts_after(${start_id});" > "$TMP_DIR/alerts.json"
 python3 - "$TMP_DIR/events.json" "$TMP_DIR/alerts.json" <<'PY'
 import json, pathlib, sys
 raw = pathlib.Path(sys.argv[1]).read_text(encoding="utf-8")

@@ -1,5 +1,6 @@
 -- 教材用の予約ポータルのデータベース（架空データのみ。実在の人物・企業・サービスとは無関係）
--- 会員の個人情報は7項目（氏名（漢字・カナ）、メールアドレス、電話番号、郵便番号、住所、生年月日、性別）。
+-- 会員の個人情報は7項目（氏名（漢字・カナ）、メールアドレス、電話番号、郵便番号、住所、生年月日、性別。
+-- 氏名の漢字とカナを1項目と数える。列は full_name と full_name_kana に分けているので8列）。
 -- パスワードとクレジットカード情報は持たない。
 
 CREATE TABLE lab_members (
@@ -72,18 +73,35 @@ GRANT SELECT ON lab_members, lab_sessions, lab_reservations TO lab_app;
 GRANT INSERT ON lab_access_events TO lab_app;
 GRANT USAGE ON SEQUENCE lab_access_events_event_id_seq TO lab_app;
 
--- 検知（solution で追加）：直近5分の読み込みの記録から、拒否が3回以上あった会員か、
--- 5種類以上の対象を読みにいった会員を「不審な読み手」として挙げる（運用者が postgres で参照する）
+-- 検知（solution で追加）：読み込みの記録から、拒否が3回以上あった会員か、
+-- 5種類以上の対象を読みにいった会員を「不審な読み手」として挙げる（運用者が postgres で参照する）。
+-- lab_reader_alerts_after(n) は event_id が n より大きい記録（＝ある時点より後に増えた記録）だけで判定する。
+-- 検証スクリプトはこれを使い、同じコンテナで続けて流しても前回の実行の記録に左右されないようにしている。
+CREATE FUNCTION lab_reader_alerts_after(after_event_id BIGINT, look_back INTERVAL DEFAULT interval '5 minutes')
+RETURNS TABLE (
+    actor_member_id    INTEGER,
+    denied_count       BIGINT,
+    distinct_targets   BIGINT,
+    rate_limited_count BIGINT,
+    first_seen         TIMESTAMPTZ,
+    last_seen          TIMESTAMPTZ
+)
+LANGUAGE sql STABLE AS $$
+    SELECT e.actor_member_id,
+           count(*) FILTER (WHERE e.decision LIKE 'denied%'),
+           count(DISTINCT e.target_ref),
+           count(*) FILTER (WHERE e.decision = 'denied_rate_limited'),
+           min(e.occurred_at),
+           max(e.occurred_at)
+    FROM lab_access_events e
+    WHERE e.actor_member_id IS NOT NULL
+      AND e.event_id > after_event_id
+      AND e.occurred_at > now() - look_back
+    GROUP BY e.actor_member_id
+    HAVING count(*) FILTER (WHERE e.decision LIKE 'denied%') >= 3
+        OR count(DISTINCT e.target_ref) >= 5
+$$;
+
+-- 運用者が見る入口：直近5分のすべての記録で判定する
 CREATE VIEW lab_reader_alerts AS
-SELECT actor_member_id,
-       count(*) FILTER (WHERE decision LIKE 'denied%')  AS denied_count,
-       count(DISTINCT target_ref)                       AS distinct_targets,
-       count(*) FILTER (WHERE decision = 'denied_rate_limited') AS rate_limited_count,
-       min(occurred_at) AS first_seen,
-       max(occurred_at) AS last_seen
-FROM lab_access_events
-WHERE actor_member_id IS NOT NULL
-  AND occurred_at > now() - interval '5 minutes'
-GROUP BY actor_member_id
-HAVING count(*) FILTER (WHERE decision LIKE 'denied%') >= 3
-    OR count(DISTINCT target_ref) >= 5;
+SELECT * FROM lab_reader_alerts_after(0);
