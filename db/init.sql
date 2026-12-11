@@ -71,3 +71,19 @@ GRANT USAGE ON SCHEMA public TO lab_app;
 GRANT SELECT ON lab_members, lab_sessions, lab_reservations TO lab_app;
 GRANT INSERT ON lab_access_events TO lab_app;
 GRANT USAGE ON SEQUENCE lab_access_events_event_id_seq TO lab_app;
+
+-- 検知（solution で追加）：直近5分の読み込みの記録から、拒否が3回以上あった会員か、
+-- 5種類以上の対象を読みにいった会員を「不審な読み手」として挙げる（運用者が postgres で参照する）
+CREATE VIEW lab_reader_alerts AS
+SELECT actor_member_id,
+       count(*) FILTER (WHERE decision LIKE 'denied%')  AS denied_count,
+       count(DISTINCT target_ref)                       AS distinct_targets,
+       count(*) FILTER (WHERE decision = 'denied_rate_limited') AS rate_limited_count,
+       min(occurred_at) AS first_seen,
+       max(occurred_at) AS last_seen
+FROM lab_access_events
+WHERE actor_member_id IS NOT NULL
+  AND occurred_at > now() - interval '5 minutes'
+GROUP BY actor_member_id
+HAVING count(*) FILTER (WHERE decision LIKE 'denied%') >= 3
+    OR count(DISTINCT target_ref) >= 5;

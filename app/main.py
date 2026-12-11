@@ -3,14 +3,14 @@
 公式発表の構造（予約システムのアクセス制御の不備）を学ぶために創作した最小構成。
 実在のシステムの再現ではない。架空データのみを扱う。
 """
-from fastapi import FastAPI, HTTPException, Request
+from fastapi import FastAPI, Request
 from fastapi.responses import HTMLResponse
 
 import booking_core as core
 from partner_booking import router as partner_router
 
 SERVICE_ID = "jusnity-lab-d07-booking"
-VARIANT = "vulnerable-main"
+VARIANT = "hardened-solution"
 
 app = FastAPI(title="Demo Booking Portal (lab)", docs_url=None, redoc_url=None, openapi_url=None)
 app.include_router(partner_router)
@@ -23,8 +23,9 @@ INDEX_HTML = """<!doctype html>
 <ul>
   <li><code>GET /api/session</code>：ログイン中の会員</li>
   <li><code>GET /api/reservations</code>：自分の予約の一覧</li>
-  <li><code>GET /api/reservations/{reservation_id}</code>：予約の詳細（連絡先を含む）</li>
-  <li><code>GET /api/members/{member_id}</code>：会員の個人情報</li>
+  <li><code>GET /api/reservations/{reservation_id}</code>：予約の詳細（連絡先を含む。本人の予約だけ）</li>
+  <li><code>GET /api/members/me</code>：自分の個人情報</li>
+  <li><code>GET /api/members/{member_id}</code>：会員の個人情報（本人の分だけ）</li>
 </ul>
 <p>どの API も <code>Authorization: Bearer &lt;token&gt;</code> が必要です。</p>
 </body></html>
@@ -55,17 +56,27 @@ def list_my_reservations(request: Request) -> dict:
 
 @app.get("/api/reservations/{reservation_id}")
 def get_reservation(reservation_id: int, request: Request) -> dict:
-    core.require_actor(request)
-    reservation = core.fetch_reservation(reservation_id)
-    if reservation is None:
-        raise HTTPException(status_code=404, detail="not_found")
+    reservation = core.guarded_read(
+        request, "reservation_detail", f"reservation:{reservation_id}",
+        lambda actor: core.owned_reservation(actor, reservation_id, portal="main"),
+    )
     return {"reservation": reservation}
+
+
+@app.get("/api/members/me")
+def get_my_member(request: Request) -> dict:
+    """識別子を外から受け取らず、ログイン中の会員本人の情報を返す。"""
+    member = core.guarded_read(
+        request, "member_detail", "member:me",
+        lambda actor: core.owned_member(actor, actor["member_id"], portal="main"),
+    )
+    return {"member": member}
 
 
 @app.get("/api/members/{member_id}")
 def get_member(member_id: int, request: Request) -> dict:
-    core.require_actor(request)
-    member = core.fetch_member(member_id)
-    if member is None:
-        raise HTTPException(status_code=404, detail="not_found")
+    member = core.guarded_read(
+        request, "member_detail", f"member:{member_id}",
+        lambda actor: core.owned_member(actor, member_id, portal="main"),
+    )
     return {"member": member}
